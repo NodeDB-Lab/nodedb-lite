@@ -36,7 +36,7 @@ use crate::query::txn::block::TxnBlock;
 use crate::query::txn::vector::FieldVectors;
 use crate::storage::engine::StorageEngine;
 
-use super::super::policy::DocumentWritePolicy;
+use super::super::policy::{DocumentWritePolicy, RowWritePolicies};
 use super::super::source_commit::OwnedSourceCommit;
 use super::request::{DocumentMutation, DocumentWriteOptions};
 use super::strict_commit::{
@@ -54,6 +54,7 @@ pub(super) struct StrictStatement<'a> {
     pub(super) mutations: Vec<DocumentMutation>,
     pub(super) options: DocumentWriteOptions<'a>,
     pub(super) policy: DocumentWritePolicy,
+    pub(super) row_policies: RowWritePolicies,
 }
 
 /// Stage one strict statement into `block`'s candidate for `collection`.
@@ -95,8 +96,14 @@ pub(super) async fn stage<S: StorageEngine>(
     let mut source = PreparedStrictUnit::resume(Arc::clone(&engine.strict), candidate);
     let mark = source.changes().len();
     let _ = mark;
-    let projected =
-        super::strict::apply(engine, &mut source, statement.mutations, &statement.policy).await?;
+    let projected = super::strict::apply(
+        engine,
+        &mut source,
+        statement.mutations,
+        &statement.policy,
+        &statement.row_policies,
+    )
+    .await?;
     check_unique(engine, collection, &source).await?;
     // Each change of the statement starts from the image the candidate held,
     // so its steps move the entries the block's earlier steps left.

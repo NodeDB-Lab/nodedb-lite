@@ -13,7 +13,7 @@ use nodedb_types::result::QueryResult;
 use nodedb_types::{Namespace, RlsWriteCheck, Value};
 
 use crate::error::LiteError;
-use crate::query::document_ops::policy::DocumentWritePolicy;
+use crate::query::document_ops::policy::{DocumentWritePolicy, RowWritePolicies};
 use crate::query::engine::LiteQueryEngine;
 use crate::query::kv_ops::body::{encode_kv_body, kv_body_columns, kv_read_row};
 use crate::query::on_conflict::apply_patch;
@@ -53,16 +53,25 @@ pub async fn kv_batch_write<S: StorageEngine>(
                     .await
             }
             KvBatchIntent::CarryAbsoluteExpiry => {
-                let write_check = engine.rls_write_check(collection, crate::auth::RlsOp::Insert)?;
-                let policy = DocumentWritePolicy::compile(collection, &write_check)?;
+                let row_policies = RowWritePolicies::compile(engine, collection)?;
                 let crs = engine.crs_context();
                 let mut ops = Vec::with_capacity(entries.len());
+                let mut staged: HashMap<Vec<u8>, Value> = HashMap::with_capacity(entries.len());
                 for (key, value) in entries {
+                    let rkey = kv_key(collection, key);
+                    let prior = match staged.get(&rkey) {
+                        Some(prev) => Some(prev.clone()),
+                        None => live_entry(engine, &rkey)
+                            .await?
+                            .map(|(_, stored)| kv_read_row(key, &stored).map(Value::Object))
+                            .transpose()?,
+                    };
                     let image = Value::Object(kv_read_row(key, value)?);
-                    policy.admit(&image, &crs)?;
+                    row_policies.admit_write(prior.as_ref(), &image, &crs)?;
+                    staged.insert(rkey.clone(), image);
                     ops.push(WriteOp::Put {
                         ns: Namespace::Kv,
-                        key: kv_key(collection, key),
+                        key: rkey,
                         value: encode_value(ttl_ms, value),
                     });
                 }
@@ -237,14 +246,29 @@ async fn upsert_preserve_batch<S: StorageEngine>(
     zero_ttls: &[nodedb_physical::physical_plan::KvZeroTtl],
     rls_write_check: &RlsWriteCheck,
 ) -> Result<QueryResult, LiteError> {
-    let policy = DocumentWritePolicy::compile(collection, rls_write_check)?;
+    let explicit_policy = DocumentWritePolicy::compile(collection, rls_write_check)?;
+    let row_policies = RowWritePolicies::compile(engine, collection)?;
     let crs = engine.crs_context();
     let deadline = deadline_for(ttl_ms);
     let mut ops = Vec::with_capacity(entries.len());
+    let mut staged: HashMap<Vec<u8>, Value> = HashMap::with_capacity(entries.len());
     for (index, (key, value)) in entries.iter().enumerate() {
         let rkey = kv_key(collection, key);
+        let live = live_entry(engine, &rkey).await?;
+        let prior = match staged.get(&rkey) {
+            Some(prev) => Some(prev.clone()),
+            None => live
+                .as_ref()
+                .map(|(_, stored)| kv_read_row(key, stored).map(Value::Object))
+                .transpose()?,
+        };
+        if let Some(before) = &prior {
+            explicit_policy.admit(before, &crs)?;
+        }
         let image = Value::Object(kv_read_row(key, value)?);
-        policy.admit(&image, &crs)?;
+        explicit_policy.admit(&image, &crs)?;
+        row_policies.admit_write(prior.as_ref(), &image, &crs)?;
+        staged.insert(rkey.clone(), image);
         let entry_deadline = if ttl_ms > 0 {
             deadline
         } else if zero_ttls
@@ -255,7 +279,7 @@ async fn upsert_preserve_batch<S: StorageEngine>(
         {
             0
         } else {
-            live_entry(engine, &rkey).await?.map_or(0, |(d, _)| d)
+            live.map_or(0, |(d, _)| d)
         };
         ops.push(WriteOp::Put {
             ns: Namespace::Kv,
@@ -284,7 +308,8 @@ async fn merge_batch<S: StorageEngine>(
     rls_write_check: &RlsWriteCheck,
     zero_ttls: &[nodedb_physical::physical_plan::KvZeroTtl],
 ) -> Result<QueryResult, LiteError> {
-    let policy = DocumentWritePolicy::compile(collection, rls_write_check)?;
+    let explicit_policy = DocumentWritePolicy::compile(collection, rls_write_check)?;
+    let row_policies = RowWritePolicies::compile(engine, collection)?;
     let crs = engine.crs_context();
     let deadline = deadline_for(ttl_ms);
     // `(storage key, deadline, body)` each key holds after the entries
@@ -298,11 +323,16 @@ async fn merge_batch<S: StorageEngine>(
             Some((_, entry_deadline, body)) => Some((*entry_deadline, body.clone())),
             None => live_entry(engine, &rkey).await?,
         };
+        let prior = current
+            .as_ref()
+            .map(|(_, stored)| kv_read_row(key, stored).map(Value::Object))
+            .transpose()?;
+        if let Some(before) = &prior {
+            explicit_policy.admit(before, &crs)?;
+        }
         let (next_deadline, next_body) = match current {
             None => (deadline, value.clone()),
             Some((old_deadline, stored)) => {
-                let existing = Value::Object(kv_read_row(key, &stored)?);
-                policy.admit(&existing, &crs)?;
                 // Both sides decode to rows (a raw body reads as
                 // `{"value": <text>}`). The merged row re-encodes in the
                 // stored body's shape, so a raw row stays raw.
@@ -325,7 +355,8 @@ async fn merge_batch<S: StorageEngine>(
             }
         };
         let image = Value::Object(kv_read_row(key, &next_body)?);
-        policy.admit(&image, &crs)?;
+        explicit_policy.admit(&image, &crs)?;
+        row_policies.admit_write(prior.as_ref(), &image, &crs)?;
         match position.and_then(|i| planned.get_mut(i)) {
             Some(entry) => {
                 entry.1 = next_deadline;

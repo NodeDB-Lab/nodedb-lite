@@ -13,7 +13,7 @@ use crate::query::assignments::{resolve_updates, resolve_updates_with_excluded};
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
-use super::super::policy::DocumentWritePolicy;
+use super::super::policy::{DocumentWritePolicy, RowWritePolicies};
 use super::super::returning::prepare_result_ordered;
 use super::materialize::{StrictMaterializer, decode_fields};
 use super::request::{DocumentMutation, DocumentTarget, DocumentWriteOptions};
@@ -26,6 +26,7 @@ pub(super) async fn execute<S: StorageEngine>(
     mutations: Vec<DocumentMutation>,
     options: DocumentWriteOptions<'_>,
     policy: DocumentWritePolicy,
+    row_policies: RowWritePolicies,
 ) -> Result<QueryResult, LiteError> {
     if let Some(block) = engine.txn_blocks.block_for(permit) {
         return super::strict_block::stage(
@@ -37,6 +38,7 @@ pub(super) async fn execute<S: StorageEngine>(
                 mutations,
                 options,
                 policy,
+                row_policies,
             },
         )
         .await;
@@ -47,7 +49,7 @@ pub(super) async fn execute<S: StorageEngine>(
         permit.ordinal_admission(),
         collection,
     )?;
-    let projected = apply(engine, &mut source, mutations, &policy).await?;
+    let projected = apply(engine, &mut source, mutations, &policy, &row_policies).await?;
     let result = statement_result(engine, source.schema(), &projected, options)?;
     commit_strict_unit(
         engine,
@@ -70,6 +72,7 @@ pub(super) async fn apply<S: StorageEngine>(
     source: &mut PreparedStrictUnit<S>,
     mutations: Vec<DocumentMutation>,
     policy: &DocumentWritePolicy,
+    row_policies: &RowWritePolicies,
 ) -> Result<Vec<nodedb_types::Value>, LiteError> {
     let schema = source.schema().clone();
     let materializer = StrictMaterializer::new(engine, source.collection(), &schema)?;
@@ -149,11 +152,22 @@ pub(super) async fn apply<S: StorageEngine>(
                     .await?
             }
         };
-        if let Some(change) = change
-            && let Some(row) = change.after.as_ref().or(change.before.as_ref())
-        {
-            policy.admit(row, &crs)?;
-            projected.push(row.clone());
+        if let Some(change) = change {
+            match (&change.before, &change.after) {
+                (before, Some(after)) => {
+                    if let Some(prev) = before {
+                        policy.admit(prev, &crs)?;
+                    }
+                    policy.admit(after, &crs)?;
+                    row_policies.admit_write(before.as_ref(), after, &crs)?;
+                    projected.push(after.clone());
+                }
+                (Some(before), None) => {
+                    policy.admit(before, &crs)?;
+                    projected.push(before.clone());
+                }
+                (None, None) => {}
+            }
         }
     }
     Ok(projected)

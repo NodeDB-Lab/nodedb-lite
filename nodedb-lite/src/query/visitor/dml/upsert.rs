@@ -269,6 +269,8 @@ async fn columnar_upsert<S: StorageEngine>(
         })
         .collect::<Result<Vec<_>, LiteError>>()?;
 
+    let row_policies =
+        crate::query::document_ops::policy::RowWritePolicies::compile(engine, collection)?;
     let mark = write.mark();
     let mut observed = Vec::with_capacity(incoming.len());
     let values = write
@@ -279,28 +281,41 @@ async fn columnar_upsert<S: StorageEngine>(
             &incoming,
             permit.ordinal_admission(),
             |_, incoming, stamp| {
+                let crs = engine.crs_context();
                 let mut values = incoming.to_vec();
                 super::columnar::stamp_row(&schema, &mut values, stamp)?;
-                materializer.finish_generated(values, &engine.crs_context())
+                let after = materializer.finish_generated(values, &crs)?;
+                row_policies.admit_write(None, &row_object(&schema.columns, &after), &crs)?;
+                Ok(after)
             },
             |_, incoming, stored, stamp| {
+                let crs = engine.crs_context();
                 observed.push(stored.map(<[nodedb_types::Value]>::to_vec));
-                let Some(stored) = stored.filter(|_| !updates.is_empty()) else {
-                    return Ok(incoming.to_vec());
+                let after = match stored.filter(|_| !updates.is_empty()) {
+                    None => incoming.to_vec(),
+                    Some(stored) => {
+                        let mut resolved = resolve_updates_with_excluded(
+                            &updates,
+                            &row_object(&schema.columns, stored),
+                            &row_object(&schema.columns, incoming),
+                            &crs,
+                        )?;
+                        if let Some(index) = schema.ts_system_idx() {
+                            resolved.insert(
+                                schema.columns[index].name.clone(),
+                                nodedb_types::Value::Integer(stamp),
+                            );
+                        }
+                        materializer.update(stored, resolved, &crs)?
+                    }
                 };
-                let mut resolved = resolve_updates_with_excluded(
-                    &updates,
-                    &row_object(&schema.columns, stored),
-                    &row_object(&schema.columns, incoming),
-                    &engine.crs_context(),
+                let prior = stored.map(|s| row_object(&schema.columns, s));
+                row_policies.admit_write(
+                    prior.as_ref(),
+                    &row_object(&schema.columns, &after),
+                    &crs,
                 )?;
-                if let Some(index) = schema.ts_system_idx() {
-                    resolved.insert(
-                        schema.columns[index].name.clone(),
-                        nodedb_types::Value::Integer(stamp),
-                    );
-                }
-                materializer.update(stored, resolved, &engine.crs_context())
+                Ok(after)
             },
         )
         .await?;

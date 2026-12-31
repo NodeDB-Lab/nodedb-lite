@@ -64,6 +64,44 @@ impl DocumentWritePolicy {
     }
 }
 
+/// Pair of compiled `INSERT` and `UPDATE` policies for write statements that
+/// can either create a new row or overwrite an existing one.
+#[cfg(feature = "sql")]
+pub(crate) struct RowWritePolicies {
+    insert: DocumentWritePolicy,
+    update: DocumentWritePolicy,
+}
+
+#[cfg(feature = "sql")]
+impl RowWritePolicies {
+    pub(crate) fn compile<S: crate::storage::engine::StorageEngine>(
+        engine: &crate::query::engine::LiteQueryEngine<S>,
+        collection: &str,
+    ) -> Result<Self, LiteError> {
+        let insert_check = engine.rls_write_check(collection, crate::auth::RlsOp::Insert)?;
+        let update_check = engine.rls_write_check(collection, crate::auth::RlsOp::Update)?;
+        Ok(Self {
+            insert: DocumentWritePolicy::compile(collection, &insert_check)?,
+            update: DocumentWritePolicy::compile(collection, &update_check)?,
+        })
+    }
+
+    pub(crate) fn admit_write(
+        &self,
+        prior: Option<&Value>,
+        after: &Value,
+        crs: &CrsContext<'_>,
+    ) -> Result<(), LiteError> {
+        match prior {
+            Some(before) => {
+                self.update.admit(before, crs)?;
+                self.update.admit(after, crs)
+            }
+            None => self.insert.admit(after, crs),
+        }
+    }
+}
+
 /// The plain-document read projection retains stored keys and supplies the
 /// document identity under `identity_column` when the body omits it.
 pub(crate) fn native_public_row(
@@ -162,3 +200,7 @@ mod tests {
         assert!(!custom.contains_key("id"));
     }
 }
+
+#[cfg(all(test, feature = "sql", feature = "columnar"))]
+#[path = "policy_rls_tests.rs"]
+mod policy_rls_tests;
