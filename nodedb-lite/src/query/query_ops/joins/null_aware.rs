@@ -283,12 +283,12 @@ mod tests {
         assert_eq!(
             kept_values(&[text("5")]),
             vec![text("5.0"), text("abc")],
-            "'5' = 5 and 5.0, and '5' <> '5.0' and 'abc' as text"
+            "'5' is incomparable with 5 and 5.0, and '5' <> '5.0' and 'abc' as text"
         );
         assert_eq!(
             kept_values(&[Value::Integer(5)]),
             Vec::<Value>::new(),
-            "every numeric text equals 5, 'abc' = 5 is unknown"
+            "5 and 5.0 equal 5, and text is incomparable with 5"
         );
         assert_eq!(
             kept_values(&[Value::Bool(true)]),
@@ -297,8 +297,8 @@ mod tests {
         );
         assert_eq!(
             kept_values(&[Value::Integer(7)]),
-            vec![text("5"), Value::Integer(5), Value::Float(5.0), text("5.0")],
-            "each number differs from 7, 'abc' = 7 is unknown"
+            vec![Value::Integer(5), Value::Float(5.0)],
+            "each number differs from 7, and text is incomparable with 7"
         );
     }
 
@@ -361,8 +361,13 @@ mod tests {
         let set = || vec![row(&[("y", text("5")), ("tag", text("a"))])];
         assert_eq!(
             residual_kept(set(), tag_is("a")),
-            vec![text("5.0"), text("abc")],
-            "the residual accepts '5', so its matches drop"
+            vec![
+                Value::Integer(5),
+                Value::Float(5.0),
+                text("5.0"),
+                text("abc")
+            ],
+            "the residual accepts '5', so its exact match drops"
         );
         assert_eq!(
             residual_kept(set(), tag_is("b")),

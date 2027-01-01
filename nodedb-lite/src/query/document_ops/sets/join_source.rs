@@ -136,10 +136,11 @@ mod tests {
     }
 
     #[test]
-    fn text_that_reads_as_a_number_matches_that_number() {
+    fn text_that_reads_as_a_number_does_not_match_that_number() {
         let source = source(vec![text("5")]);
-        assert_eq!(probe(&source, Value::Integer(5)), Some(0));
-        assert_eq!(probe(&source, Value::Float(5.0)), Some(0));
+        assert_eq!(probe(&source, text("5")), Some(0));
+        assert_eq!(probe(&source, Value::Integer(5)), None);
+        assert_eq!(probe(&source, Value::Float(5.0)), None);
     }
 
     #[test]
@@ -160,7 +161,7 @@ mod tests {
 
     #[test]
     fn equal_keys_of_different_kinds_are_a_build_error() {
-        let rows = vec![row(Value::Integer(1)), row(text("1.0"))];
+        let rows = vec![row(Value::Integer(1)), row(Value::Float(1.0))];
         for statement in ["MERGE", "UPDATE ... FROM"] {
             match JoinSource::build(statement, "src", "k", &rows) {
                 Err(LiteError::BadRequest { detail }) => {
@@ -173,15 +174,12 @@ mod tests {
         }
     }
 
-    /// `5` equals both `'5'` and `'5.0'`, which differ from each other: a
-    /// target key of `5` matches two source rows.
+    /// Under `#785`, numeric `5` does not equal text `'5'` or `'5.0'`, so
+    /// probing with `5` matches neither source row.
     #[test]
-    fn a_target_key_two_source_rows_equal_is_an_error() {
+    fn a_numeric_target_key_matches_neither_numeric_text_row() {
         let source = source(vec![text("5"), text("5.0")]);
-        assert!(matches!(
-            source.probe(Some(&Value::Integer(5))),
-            Err(LiteError::BadRequest { .. })
-        ));
+        assert_eq!(probe(&source, Value::Integer(5)), None);
         assert_eq!(probe(&source, text("5")), Some(0));
         assert_eq!(probe(&source, text("5.0")), Some(1));
     }

@@ -406,20 +406,18 @@ mod tests {
         }
     }
 
-    /// `'5'` and `'5.0'` share a route key and do not match. The right
-    /// cursor stays at the run start, so a later left row of the run still
-    /// reads every right row of it.
+    /// `'5'` and `'5.0'` compare as text and do not match. Under `#785`,
+    /// numeric `5` matches neither `'5'` nor `'5.0'`.
     #[test]
     fn sort_merge_confirms_each_pair_of_a_run() {
-        let pairs = |rows: Vec<HashMap<String, Value>>| key_pairs(&rows);
         assert!(merge(vec![text("5")], vec![text("5.0")], "inner").is_empty());
-        assert_eq!(
-            pairs(merge(
+        assert!(
+            merge(
                 vec![text("5"), Value::Integer(5)],
                 vec![text("5.0")],
                 "inner"
-            )),
-            key_pairs(&[row(&[("l.key", Value::Integer(5)), ("r.key", text("5.0"))])])
+            )
+            .is_empty()
         );
         assert_eq!(
             merge(
@@ -428,8 +426,8 @@ mod tests {
                 "inner"
             )
             .len(),
-            4,
-            "'5' with '5', '5.0' with '5.0', 5 with both"
+            2,
+            "'5' with '5' and '5.0' with '5.0'"
         );
         assert_eq!(
             merge(vec![text("5")], vec![text("5.0")], "semi"),
@@ -455,8 +453,8 @@ mod tests {
                 "right"
             )),
             key_pairs(&[
-                row(&[("l.key", Value::Integer(5)), ("r.key", text("5"))]),
-                row(&[("l.key", Value::Integer(5)), ("r.key", text("5.0"))]),
+                row(&[("r.key", text("5"))]),
+                row(&[("r.key", text("5.0"))]),
                 row(&[("r.key", text("abc"))]),
             ])
         );

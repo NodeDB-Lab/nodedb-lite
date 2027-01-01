@@ -208,7 +208,7 @@ mod tests {
     }
 
     /// An outer correlation value reads every group whose correlation value
-    /// `sql_order` reports equal. `'5'` and `'5.0'` stay two groups.
+    /// `sql_order` reports equal. Numbers never match text strings.
     #[test]
     fn a_correlation_value_reads_every_equal_group() {
         let side = vec![
@@ -219,17 +219,17 @@ mod tests {
             row(&[("user_id", Value::Null), ("tag", text("e"))]),
         ];
         let user = |id: Value, name: &str| vec![row(&[("id", id), ("name", text(name))])];
-        // 5 reads the groups '5', 5 and '5.0'.
-        assert_eq!(kept(user(Value::Integer(5), "a"), &side), 0);
+        // 5 reads only group 5, never '5' or '5.0'.
+        assert_eq!(kept(user(Value::Integer(5), "a"), &side), 1);
         assert_eq!(kept(user(Value::Integer(5), "b"), &side), 0);
-        assert_eq!(kept(user(Value::Integer(5), "c"), &side), 0);
+        assert_eq!(kept(user(Value::Integer(5), "c"), &side), 1);
         assert_eq!(kept(user(Value::Integer(5), "d"), &side), 1);
-        // '5' reads '5' and 5, never '5.0'.
+        // '5' reads only group '5', never 5 or '5.0'.
         assert_eq!(kept(user(text("5"), "c"), &side), 1);
-        assert_eq!(kept(user(text("5"), "b"), &side), 0);
-        // '5.0' reads 5 and '5.0', never '5'.
+        assert_eq!(kept(user(text("5"), "b"), &side), 1);
+        // '5.0' reads only group '5.0', never '5' or 5.
         assert_eq!(kept(user(text("5.0"), "a"), &side), 1);
-        assert_eq!(kept(user(Value::Float(5.0), "a"), &side), 0);
+        assert_eq!(kept(user(Value::Float(5.0), "a"), &side), 1);
         assert_eq!(kept(user(text("abc"), "d"), &side), 0);
         assert_eq!(kept(user(text("abc"), "e"), &side), 1);
     }

@@ -83,7 +83,7 @@ mod tests {
             &Value::String("abc".into()),
             &Value::Integer(0)
         ));
-        assert!(key_equals(&Value::String("7".into()), &Value::Integer(7)));
+        assert!(!key_equals(&Value::String("7".into()), &Value::Integer(7)));
         assert!(!key_equals(
             &Value::String("1.0".into()),
             &Value::String("1".into())

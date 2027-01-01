@@ -433,10 +433,10 @@ mod tests {
     /// A probe pairs with the build rows `sql_order` reports equal.
     #[test]
     fn a_hash_join_matches_by_sql_order() {
-        assert_eq!(matched_ids(Value::Integer(5)), vec![0, 1, 2, 3]);
-        assert_eq!(matched_ids(Value::Float(5.0)), vec![0, 1, 2, 3]);
-        assert_eq!(matched_ids(text("5")), vec![0, 1, 2]);
-        assert_eq!(matched_ids(text("5.0")), vec![1, 2, 3]);
+        assert_eq!(matched_ids(Value::Integer(5)), vec![1, 2]);
+        assert_eq!(matched_ids(Value::Float(5.0)), vec![1, 2]);
+        assert_eq!(matched_ids(text("5")), vec![0]);
+        assert_eq!(matched_ids(text("5.0")), vec![3]);
         assert_eq!(matched_ids(text("abc")), vec![4]);
         assert!(matched_ids(Value::Null).is_empty());
         assert!(matched_ids(Value::Bool(true)).is_empty());
@@ -470,7 +470,13 @@ mod tests {
             .collect();
         assert_eq!(
             unmatched,
-            vec![&Value::Integer(3), &Value::Integer(4), &Value::Integer(5)]
+            vec![
+                &Value::Integer(1),
+                &Value::Integer(2),
+                &Value::Integer(3),
+                &Value::Integer(4),
+                &Value::Integer(5),
+            ]
         );
     }
 }

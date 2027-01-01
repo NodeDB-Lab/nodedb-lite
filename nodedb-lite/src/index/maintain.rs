@@ -404,7 +404,7 @@ mod tests {
         let catalog = IndexCatalog::new();
         let rows = [
             ("d1".to_string(), row("n", Value::Integer(5))),
-            ("d2".to_string(), row("n", Value::String("5".into()))),
+            ("d2".to_string(), row("n", Value::Float(5.0))),
         ];
         assert!(catalog.install(def("n", true), rows).is_err());
         assert!(catalog.defs().is_empty());
