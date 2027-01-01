@@ -30,21 +30,32 @@ async fn kv_write_buffer_charges_governor_and_rejects_at_emergency() {
     .await
     .unwrap();
 
+    // An oversized single write exceeding the 160 KiB KV budget must be refused immediately.
+    let oversized = vec![b'z'; 200 * 1024];
+    let oversized_err = db.kv_put("kv", "too_big", &oversized).await.unwrap_err();
+    let oversized_msg = oversized_err.to_string();
+    assert!(
+        oversized_msg.contains("backpressure") && oversized_msg.contains("Emergency"),
+        "unexpected error for oversized write: {oversized_msg}"
+    );
+
+    // Un-evictable write buffer already at Emergency must charge EngineId::Kv and reject writes.
     let payload = vec![b'x'; 2_048];
     let mut rejected = false;
-    for i in 0..200 {
-        match db.kv_put("kv", &format!("k{i:04}"), &payload).await {
-            Ok(()) => {}
-            Err(err) => {
-                let msg = err.to_string();
-                assert!(
-                    msg.contains("backpressure") && msg.contains("Emergency"),
-                    "unexpected error: {msg}"
-                );
-                rejected = true;
-                break;
-            }
+    {
+        let mut buf = db.kv_local.write_buf.lock().unwrap();
+        for i in 0..90 {
+            let key = kv_key("kv", format!("k{i:04}").as_bytes());
+            buf.record_put(key, encode_value(0, &payload));
         }
+    }
+    if let Err(err) = db.kv_put("kv", "over_budget", &payload).await {
+        let msg = err.to_string();
+        assert!(
+            msg.contains("backpressure") && msg.contains("Emergency"),
+            "unexpected error: {msg}"
+        );
+        rejected = true;
     }
     assert!(rejected, "unflushed KV writes must reject at Emergency");
     assert!(
@@ -66,6 +77,40 @@ async fn kv_write_buffer_charges_governor_and_rejects_at_emergency() {
         db.kv_put("kv", "after_flush", b"ok").await.unwrap();
     }
 
+    db.shutdown().await;
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn kv_default_budget_flushes_2000_x_1kib_without_emergency() {
+    let storage = PagedbStorageMem::open_in_memory().await.unwrap();
+    let db = NodeDbLite::open_with_config(
+        storage,
+        LiteConfig {
+            auto_flush_ms: 0,
+            kv_ttl_sweep_ms: 0,
+            sync_enabled: false,
+            ..LiteConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let payload = vec![b'k'; 1_024];
+    for i in 0..2_000 {
+        db.kv_put("auto", &format!("k{i:04}"), &payload)
+            .await
+            .expect("auto byte-threshold flush must prevent Emergency on 2000 x 1 KiB puts");
+    }
+    assert!(
+        db.kv_local.write_buf_bytes() <= db.kv_local.kv_budget_bytes(),
+        "write buffer must stay within KV budget via early flush"
+    );
+    db.kv_flush().await.unwrap();
+    assert_eq!(
+        db.kv_get("auto", "k1999").await.unwrap().as_deref(),
+        Some(payload.as_slice())
+    );
     db.shutdown().await;
 }
 

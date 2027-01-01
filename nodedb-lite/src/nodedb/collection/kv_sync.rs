@@ -31,7 +31,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// and writes nothing. The new value syncs to Origin like any put.
     pub async fn kv_increment(&self, collection: &str, key: &str, delta: i64) -> NodeDbResult<i64> {
         check_user_collection(collection)?;
-        self.kv_check_pressure()?;
+        self.kv_check_pressure(crate::nodedb::core::kv_local::kv_encoded_put_bytes(
+            collection, key, 20,
+        ))?;
         self.fts_state
             .commits
             .check_writable("kv_increment")
@@ -70,6 +72,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .await?;
             return Ok(value);
         }
+        self.kv_check_pressure(crate::nodedb::core::kv_local::kv_buffered_put_bytes(
+            collection,
+            key,
+            written.len(),
+        ))?;
         self.kv_buffer_put(collection, key, &written, deadline, order)
             .await?;
         Ok(value)
