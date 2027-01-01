@@ -450,9 +450,9 @@ mod tests {
         );
     }
 
-    /// Keyed tests match by `sql_order`: text that reads as a number equals
-    /// it, two strings compare as text, and a pair with no order is UNKNOWN
-    /// for `NOT IN`.
+    /// Keyed tests match by `sql_order`: numbers never match text strings,
+    /// two strings compare as text, and a pair with no order is UNKNOWN for
+    /// `NOT IN`.
     #[test]
     fn keyed_tests_match_by_sql_order() {
         let keys = amount_keys();
@@ -464,8 +464,8 @@ mod tests {
             Vec::new(),
         )
         .expect("build");
-        assert!(passes(&semi, &merged(Value::Integer(5))));
-        assert!(passes(&semi, &merged(Value::Float(5.0))));
+        assert!(!passes(&semi, &merged(Value::Integer(5))));
+        assert!(!passes(&semi, &merged(Value::Float(5.0))));
         assert!(!passes(&semi, &merged(s("5.0"))), "'5.0' <> '5' as text");
         assert!(passes(&semi, &merged(s("abc"))));
 
@@ -476,7 +476,7 @@ mod tests {
             Vec::new(),
         )
         .expect("build");
-        assert!(!passes(&anti, &merged(s("5.0"))));
+        assert!(passes(&anti, &merged(s("5.0"))));
         assert!(passes(&anti, &merged(s("abc"))));
 
         let not_in = tests_of(
@@ -507,7 +507,7 @@ mod tests {
             grouped(s("5"), Value::Integer(1)),
             grouped(Value::Integer(5), Value::Integer(2)),
         ]);
-        assert!(!passes(
+        assert!(passes(
             &correlated,
             &user_row(Value::Integer(5), Value::Integer(1))
         ));

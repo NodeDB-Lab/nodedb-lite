@@ -246,8 +246,7 @@ mod tests {
         assert_eq!(rows[0].get("q.v"), Some(&Value::Integer(3)));
     }
 
-    /// Keys match under `sql_order`: two build rows that both equal a probe
-    /// key are two matches, though their keys differ.
+    /// Keys match under `sql_order`: numeric values do not match text strings.
     #[test]
     fn scalar_keys_match_by_sql_order() {
         let side = || {
@@ -262,15 +261,9 @@ mod tests {
             let rows = probe(vec![keyed(key)], side(), usize::MAX).expect("probe");
             rows.first().and_then(|row| row.get("q.v")).cloned()
         };
-        assert!(matches!(
-            probe(vec![keyed(Value::Integer(5))], side(), usize::MAX),
-            Err(LiteError::CardinalityViolation { .. })
-        ));
-        assert!(matches!(
-            probe(vec![keyed(Value::String("5".into()))], side(), usize::MAX),
-            Err(LiteError::CardinalityViolation { .. })
-        ));
-        assert_eq!(one(Value::String("5.0".into())), Some(Value::Integer(2)));
+        assert_eq!(one(Value::Integer(5)), Some(Value::Integer(2)));
+        assert_eq!(one(Value::String("5".into())), Some(Value::Integer(1)));
+        assert_eq!(one(Value::String("5.0".into())), None);
         assert_eq!(one(Value::String("abc".into())), Some(Value::Integer(3)));
         assert_eq!(one(Value::Null), None);
         assert_eq!(one(Value::Float(6.0)), None);

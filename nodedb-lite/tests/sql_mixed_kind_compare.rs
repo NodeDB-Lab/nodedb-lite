@@ -161,10 +161,10 @@ async fn document_strings_compare_as_text() {
         "mkc_docs",
         "k",
         &[
-            ("n < '9'", &["r1", "r2", "r3"][..]),
-            ("NOT (n >= '9')", &["r1", "r2", "r3"][..]),
-            ("n > 9", &["r1"][..]),
-            ("NOT (n <= 9)", &["r1"][..]),
+            ("n < '9'", &["r1", "r3"][..]),
+            ("NOT (n >= '9')", &["r1", "r3"][..]),
+            ("n > 9", &[][..]),
+            ("NOT (n <= 9)", &[][..]),
         ],
     )
     .await;
@@ -487,7 +487,7 @@ async fn having_follows_the_sql_order() {
     }
     let counted = "SELECT k, count(*) AS c FROM mkc_docs GROUP BY k";
     for (having, want) in [
-        ("count(*) = '1'", &["r1", "r2", "r3"][..]),
+        ("count(*) = '1'", &[][..]),
         ("count(*) > 'abc'", &[][..]),
         ("NOT (count(*) > 'abc')", &[][..]),
     ] {

@@ -280,20 +280,15 @@ fn a_non_boolean_predicate_is_a_datatype_mismatch() {
     );
 }
 
-/// Text against a number reads as that number. Text that does not
-/// read, and a bool, are incomparable with a number: the comparison is
+/// Text and bool values are incomparable with a number: the comparison is
 /// UNKNOWN, so neither it nor its negation keeps a group.
 #[test]
 fn a_mixed_kind_comparison_follows_the_sql_order() {
-    assert_eq!(
-        kept(comparison(
-            "total",
-            CompareOp::Eq,
-            SqlValue::String("5".into())
-        )),
-        ["g5"]
-    );
-    for literal in [SqlValue::String("abc".into()), SqlValue::Bool(true)] {
+    for literal in [
+        SqlValue::String("5".into()),
+        SqlValue::String("abc".into()),
+        SqlValue::Bool(true),
+    ] {
         let eq = || comparison("total", CompareOp::Eq, literal.clone());
         assert!(kept(eq()).is_empty(), "{literal:?}");
         assert!(

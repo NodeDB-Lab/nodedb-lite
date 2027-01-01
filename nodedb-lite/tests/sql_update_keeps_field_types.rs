@@ -79,7 +79,7 @@ async fn check_types_survive(db: &Db, collection: &str, update: &[String]) {
     let one = vec!["r1".to_string()];
     for predicate in [
         "d = 1.5",
-        "d = '1.5'",
+        "d = 1.50",
         "at < '2020-03-05 11:00:00'",
         "at > TIMESTAMP '2020-03-05 10:00:00'",
         "n = 2",
@@ -87,6 +87,8 @@ async fn check_types_survive(db: &Db, collection: &str, update: &[String]) {
         let query = format!("SELECT id FROM {collection} WHERE {predicate}");
         assert_eq!(keys(db, &query).await, one, "{query}");
     }
+    let query = format!("SELECT id FROM {collection} WHERE d = '1.5'");
+    assert!(keys(db, &query).await.is_empty(), "{query}");
     let query = format!("SELECT d FROM {collection} WHERE id = 'r1'");
     assert_eq!(keys(db, &query).await, vec!["1.50".to_string()], "{query}");
 }

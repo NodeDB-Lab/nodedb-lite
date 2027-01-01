@@ -3,10 +3,11 @@
 //! Equality joins match rows as a WHERE `=` compares them, as on Origin.
 //!
 //! Schemaless fields carry no plan-time type, so the runtime comparison
-//! decides. Text that reads as a number equals that number: `'5' = 5` and
-//! `'5.0' = 5`. Two strings compare as text: `'5' <> '5.0'`. A pair of kinds
-//! with no order, such as a number and a bool, is UNKNOWN: `NOT IN` drops the
-//! row, as a NULL in the set does.
+//! decides. Equal numbers compare equal across integer and float (`5 = 5.0`),
+//! while text never compares equal to a number (`'5' <> 5`, `'5.0' <> 5`).
+//! Two strings compare as text: `'5' <> '5.0'`. A pair of kinds with no order,
+//! such as a number and text or a number and a bool, is UNKNOWN: `NOT IN` drops
+//! the row, as a NULL in the set does.
 //!
 //! The cases cover an inner join, `IN`, `EXISTS`, `NOT EXISTS`, `NOT IN`,
 //! `UPDATE ... FROM`, and `MERGE`. Two source rows with equal join keys fail
@@ -136,19 +137,9 @@ async fn an_inner_join_pairs_rows_by_where_equality() {
             .map(|(l, r)| vec![l.to_string(), r.to_string()])
             .collect()
     };
-    // `5` and `5.0` equal `'5'` and `5`. `'5.0'` equals `5` but not `'5'`.
     assert_eq!(
         rows(&db, sql).await,
-        pairs(&[
-            ("l1", "r1"),
-            ("l1", "r2"),
-            ("l2", "r1"),
-            ("l2", "r2"),
-            ("l3", "r1"),
-            ("l3", "r2"),
-            ("l4", "r2"),
-            ("l5", "r3"),
-        ]),
+        pairs(&[("l1", "r1"), ("l2", "r2"), ("l3", "r2"), ("l5", "r3")]),
         "{sql}"
     );
 }
@@ -157,13 +148,17 @@ async fn an_inner_join_pairs_rows_by_where_equality() {
 async fn in_and_exists_match_by_where_equality() {
     let db = seeded().await;
     let sql = "SELECT id FROM jm_l WHERE k IN (SELECT k FROM jm_set) ORDER BY id";
-    assert_eq!(ids(&db, sql).await, names(&["l2", "l3", "l4"]), "{sql}");
+    assert_eq!(ids(&db, sql).await, names(&["l4"]), "{sql}");
     let sql = "SELECT id FROM jm_l WHERE EXISTS \
                (SELECT 1 FROM jm_set s WHERE s.k = jm_l.k) ORDER BY id";
-    assert_eq!(ids(&db, sql).await, names(&["l2", "l3", "l4"]), "{sql}");
+    assert_eq!(ids(&db, sql).await, names(&["l4"]), "{sql}");
     let sql = "SELECT id FROM jm_l WHERE NOT EXISTS \
                (SELECT 1 FROM jm_set s WHERE s.k = jm_l.k) ORDER BY id";
-    assert_eq!(ids(&db, sql).await, names(&["l1", "l5"]), "{sql}");
+    assert_eq!(
+        ids(&db, sql).await,
+        names(&["l1", "l2", "l3", "l5"]),
+        "{sql}"
+    );
 }
 
 #[tokio::test]
@@ -171,13 +166,9 @@ async fn not_in_drops_a_row_an_incomparable_set_value_makes_unknown() {
     let db = seeded().await;
     let sql = "SELECT id FROM jm_l WHERE k NOT IN (SELECT k FROM jm_set) ORDER BY id";
     assert_eq!(ids(&db, sql).await, names(&["l1", "l5"]), "{sql}");
-    // `'abc' <> 7` has no order, so `'abc' NOT IN (7)` is UNKNOWN.
+    // Text values do not compare with number `7`, so only numeric rows qualify.
     let sql = "SELECT id FROM jm_l WHERE k NOT IN (SELECT k FROM jm_num) ORDER BY id";
-    assert_eq!(
-        ids(&db, sql).await,
-        names(&["l1", "l2", "l3", "l4"]),
-        "{sql}"
-    );
+    assert_eq!(ids(&db, sql).await, names(&["l2", "l3"]), "{sql}");
     // No value of `jm_l` compares with `true`.
     let sql = "SELECT id FROM jm_l WHERE k NOT IN (SELECT k FROM jm_bool) ORDER BY id";
     assert!(ids(&db, sql).await.is_empty(), "{sql}");
@@ -185,20 +176,20 @@ async fn not_in_drops_a_row_an_incomparable_set_value_makes_unknown() {
 
 #[tokio::test]
 async fn update_from_matches_by_where_equality() {
-    let db = seeded_update(&[("x1", "'5'")]).await;
+    let db = seeded_update(&[("x1", "5.0")]).await;
     exec_all(
         &db,
         &["UPDATE jm_t SET note = jm_src.v FROM jm_src WHERE jm_t.k = jm_src.k"],
     )
     .await;
-    // `5 = '5'` holds. `'5.0' = '5'` compares text and fails.
+    // `5 = 5.0` holds. `'5.0' = 5.0` is incomparable and fails.
     let sql = "SELECT id FROM jm_t WHERE note = 'hit' ORDER BY id";
     assert_eq!(ids(&db, sql).await, names(&["t1"]), "{sql}");
 }
 
 #[tokio::test]
 async fn merge_matches_by_where_equality() {
-    let db = seeded_update(&[("x1", "'5'")]).await;
+    let db = seeded_update(&[("x1", "5.0")]).await;
     exec_all(
         &db,
         &[
@@ -211,11 +202,11 @@ async fn merge_matches_by_where_equality() {
     assert_eq!(ids(&db, sql).await, names(&["t1"]), "{sql}");
 }
 
-/// `'5'` and `5` are equal join keys, so the source holds a duplicate. Each
+/// `5.0` and `5` are equal join keys, so the source holds a duplicate. Each
 /// statement fails before it writes, and every note stays `'none'`.
 #[tokio::test]
 async fn equal_source_keys_fail_update_from_and_merge() {
-    let db = seeded_update(&[("x1", "'5'"), ("x2", "5")]).await;
+    let db = seeded_update(&[("x1", "5.0"), ("x2", "5")]).await;
     for (statement, sql) in [
         (
             "UPDATE ... FROM",

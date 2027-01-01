@@ -228,13 +228,15 @@ mod tests {
         }
     }
 
-    /// Text against a number reads as that number.
+    /// Text against a number is incomparable under `Value::sql_order`, so it
+    /// holds under no operator.
     #[test]
-    fn numeric_text_property_compares_as_a_number() {
+    fn numeric_text_property_is_incomparable_with_a_number() {
         let stored = Value::String("10".into());
-        assert!(compare_value(&stored, &ComparisonOp::Eq, "10"));
-        assert!(compare_value(&stored, &ComparisonOp::Gt, "9"));
-        assert!(!compare_value(&stored, &ComparisonOp::Lt, "9"));
+        for op in ALL_OPS {
+            assert!(!compare_value(&stored, &op, "10"), "{op:?}");
+            assert!(!compare_value(&stored, &op, "9"), "{op:?}");
+        }
     }
 
     /// Two strings compare as bytes, and a bool property matches a bool
