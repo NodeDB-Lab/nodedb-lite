@@ -43,7 +43,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let mut ticker = crate::runtime::interval(period);
             ticker.delay_missed_ticks();
             // Consume the immediate first tick so one period elapses before sweeping.
-            ticker.tick().await;
+            if !stop.tick_or_stop(&mut ticker).await {
+                return;
+            }
             let mut cursor: Option<Vec<u8>> = None;
 
             loop {
