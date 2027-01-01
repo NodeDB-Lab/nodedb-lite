@@ -26,6 +26,23 @@ fn kv_entry_bytes(key: &[u8], value: &[u8]) -> usize {
         .saturating_add(KV_CACHE_ENTRY_OVERHEAD)
 }
 
+/// Approximate byte footprint of one encoded KV entry (`collection\0key` + 8-byte TTL + value).
+pub(crate) fn kv_encoded_put_bytes(collection: &str, key: &str, value_len: usize) -> usize {
+    collection
+        .len()
+        .saturating_add(1)
+        .saturating_add(key.len())
+        .saturating_add(value_len)
+        .saturating_add(8)
+        .saturating_add(KV_CACHE_ENTRY_OVERHEAD)
+}
+
+/// Worst-case byte growth of `KvWriteBuffer::record_put` for a new key:
+/// `ops_bytes` plus `overlay_bytes` (2x single encoded entry footprint).
+pub(crate) fn kv_buffered_put_bytes(collection: &str, key: &str, value_len: usize) -> usize {
+    kv_encoded_put_bytes(collection, key, value_len).saturating_mul(2)
+}
+
 fn kv_overlay_entry_bytes(key: &[u8], value: &Option<Vec<u8>>) -> usize {
     let val_len = value.as_ref().map_or(0, Vec::len);
     key.len()

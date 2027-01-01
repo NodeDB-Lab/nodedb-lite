@@ -60,7 +60,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
         deadline_ms: u64,
     ) -> NodeDbResult<()> {
         check_user_collection(collection)?;
-        self.kv_check_pressure()?;
+        self.kv_check_pressure(crate::nodedb::core::kv_local::kv_encoded_put_bytes(
+            collection,
+            key,
+            value.len(),
+        ))?;
         self.fts_state
             .commits
             .check_writable("kv_put")
@@ -100,27 +104,54 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 )
                 .await;
         }
+        // Re-check under `order` with exact buffered (ops + overlay) growth to
+        // prevent concurrent writers from racing past the KV budget.
+        self.kv_check_pressure(crate::nodedb::core::kv_local::kv_buffered_put_bytes(
+            collection,
+            key,
+            value.len(),
+        ))?;
         #[cfg(feature = "sql")]
         self.admit_kv_put(collection, key, value).await?;
         self.kv_buffer_put(collection, key, value, deadline_ms, order)
             .await
     }
 
-    /// Refuse a KV write while the global or KV memory budget is at Emergency pressure.
+    /// Refuse a KV write while the global or KV memory budget is at Emergency pressure,
+    /// or when `incoming_bytes` plus un-evictable KV memory exceeds the KV budget.
     ///
     /// If `EngineId::Kv` is at Emergency pressure because of evictable read-cache
     /// entries, evict LRU cache entries below 80% of the KV budget first. Only
-    /// un-evictable KV memory (the write buffer) or global Emergency pressure
-    /// rejects the write.
-    pub(super) fn kv_check_pressure(&self) -> NodeDbResult<()> {
+    /// un-evictable KV memory (the write buffer), an oversized write, or global
+    /// Emergency pressure rejects the write.
+    pub(super) fn kv_check_pressure(&self, incoming_bytes: usize) -> NodeDbResult<()> {
         self.sync_kv_memory_charge();
+        let budget = self.kv_local.kv_budget_bytes();
+        let write_buf_bytes = self.kv_local.write_buf_bytes();
+        // Fail fast before evicting the read cache: eviction cannot shrink
+        // un-evictable write-buffer bytes plus the incoming write.
+        if budget > 0 && write_buf_bytes.saturating_add(incoming_bytes) > budget {
+            return Err(crate::error::LiteError::Backpressure {
+                detail: format!(
+                    "KV write rejected: kv memory budget ({budget} bytes) would be exceeded at Emergency pressure"
+                ),
+            }
+            .into());
+        }
+        let cache_bytes = self.kv_local.cache_bytes();
+        let emergency_threshold = budget.saturating_mul(95) / 100;
+        let would_breach = budget > 0
+            && write_buf_bytes
+                .saturating_add(cache_bytes)
+                .saturating_add(incoming_bytes)
+                >= emergency_threshold;
         if self.governor.engine_pressure(nodedb_mem::EngineId::Kv)
             == nodedb_mem::PressureLevel::Emergency
+            || would_breach
         {
-            let budget = self.kv_local.kv_budget_bytes();
             let target = budget.saturating_mul(80) / 100;
-            let write_buf_bytes = self.kv_local.write_buf_bytes();
-            let cache_target = target.saturating_sub(write_buf_bytes);
+            let cache_target =
+                target.saturating_sub(write_buf_bytes.saturating_add(incoming_bytes));
             let freed = self
                 .kv_local
                 .cache
@@ -151,10 +182,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let encoded = encode_value(deadline_ms, value);
 
         // Scope all mutex work so no guard is live at the await point.
+        let budget = self.kv_local.kv_budget_bytes();
+        let flush_byte_limit = budget.saturating_mul(3) / 4;
         let should_flush = {
             let mut buf = self.kv_local.write_buf.lock_or_recover();
             buf.record_put(rkey.clone(), encoded);
             buf.ops.len() >= KV_FLUSH_THRESHOLD
+                || (budget > 0 && buf.total_bytes() >= flush_byte_limit)
         };
 
         // Invalidate any cached value for this key so subsequent reads go to storage.
