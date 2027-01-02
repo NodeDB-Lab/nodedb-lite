@@ -7,6 +7,31 @@ NodeDB Lite uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [0.2.3] - 2027-01-02
+
+Row-level security write hardening, cross-device CRDT sync fidelity, modular Cargo features, key-value memory governance, and NodeDB 0.7.3 compatibility.
+
+### Added
+
+- **Shared transaction interface:** atomic multi-statement transactions with automatic rollback on drop and retryable serialization conflict detection across the shared Rust client API.
+- **Modular Cargo feature flags:** disable optional engines (`sql`, `vector`, `fts`, `graph`, `spatial`, `columnar`, `array`) and sync transport at compile time for smaller binaries, with startup checks refusing stores that contain disabled engines.
+- **Key-value memory governance and automatic TTL cleanup:** byte-budgeted key-value read cache eviction, governor memory accounting with smooth write-buffer auto-flushing and emergency backpressure, and background TTL expiration sweeps.
+- **Configurable storage buffer pool:** configure the embedded page store buffer pool size per database instance.
+- **Cursor-paginated document listing and health signals:** enumerate document IDs with cursor pagination and surface storage write errors and saturated sync queues in health checks.
+
+### Improved
+
+- **Faster strict document queries and writes:** single-primary-key reads and writes inside SQL transactions use direct point lookups, and non-text strict collections skip unused full-text and sparse-vector indexing work.
+- **NodeDB 0.7.3 compatibility:** aligned all shared engine, query, and client dependencies to NodeDB 0.7.3, including indexed document range scans, hybrid reciprocal-rank search, and strict numeric-versus-text SQL comparison semantics.
+
+### Fixed
+
+- **Row-level security write enforcement:** check row-level access policies against both existing stored rows and incoming rows across SQL updates, upserts, conflict updates, native key-value writes, document batches, and incoming remote sync updates so callers cannot overwrite rows owned by another user or tenant.
+- **Cross-device sync fidelity:** import remote CRDT history on sync pushes and snapshots so concurrent edits across devices merge cleanly instead of overwriting each other, and preserve unsent local edits when remote rows arrive before local changes are pushed.
+- **Reliability and shutdown safety:** stop remote rows from echoing back as outbound sync deltas, wait for in-flight commit tasks during shutdown, release transaction block drivers on dropped commits, advance compare-and-swap versions consistently across batch, vector, and transaction writes, support `IF NOT EXISTS` and `TIMESTAMPTZ` keys on timeseries collections, and guard array sync emission and async deletes.
+
+---
+
 ## [0.2.2] - 2026-12-22
 
 Offline row-level security, JWKS token verification, atomic versioned document updates, and NodeDB 0.7.2 compatibility.
